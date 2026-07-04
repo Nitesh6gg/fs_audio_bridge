@@ -32,7 +32,7 @@ fs_audio_bridge  ◄────────────────────
   ▼                                                      │
 Dograh Backend (AI)  ──── bot audio (Twilio JSON) ──────┘
   │
-  │  (bot audio decoded → WAV files written to /tmp/)
+  │  (bot audio decoded → WAV files written to /dev/shm/)
   ▼
 FreeSWITCH Lua script
   │  polls for WAV files, plays each one
@@ -112,7 +112,7 @@ Why send silence instead of nothing? Because the backend's speech detection need
   - `clear` event: bot finished speaking → unmute mic
 - `tickBotWAV()` fires every **200ms**:
   - Takes whatever bot audio accumulated → convert mulaw → PCM16 → write as WAV file
-  - File name: `/tmp/bot_<uuid>_0.wav`, `/tmp/bot_<uuid>_1.wav`, ...
+  - File name: `/dev/shm/bot_<uuid>_0.wav`, `/dev/shm/bot_<uuid>_1.wav`, ...
 - The Lua script polls for these WAV files every 50ms and plays each one via `session:execute("playback", path)`
 
 ### Step 5 — Call ends
@@ -121,7 +121,7 @@ When the caller hangs up:
 1. mod_audio_stream closes its WebSocket → `readFS()` detects the disconnect → calls `stop()`
 2. Bridge sends `{ "event": "stop" }` to the backend
 3. Both WebSocket connections close
-4. Remaining WAV files in `/tmp/` are cleaned up
+4. Remaining WAV files in `/dev/shm/` are cleaned up
 5. ESL hangup is sent to FreeSWITCH (`uuid_kill`) to ensure the channel is released
 
 ---
@@ -180,6 +180,82 @@ Returns how many sessions are active. Useful for monitoring.
 | `audioTick` | 20ms | Matches the RTP packet interval (one packet per 20ms at 8kHz) |
 | `wavFlush` | 200ms | Balances latency vs file I/O overhead (10 RTP packets per WAV) |
 | `silence` | 160 bytes | Exactly 20ms of mu-law silence (160 samples × 1 byte each) |
+
+---
+
+## Configuration (Environment Variables)
+
+Every setting has a sensible default, so the bridge runs with **zero configuration**.
+Override any of these via environment variables — no recompile needed.
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `BRIDGE_HTTP_ADDR` | `:3008` | Control API listen address |
+| `BRIDGE_WS_ADDR` | `:4008` | mod_audio_stream WebSocket listen address |
+| `BRIDGE_ESL_HOST` | `127.0.0.1` | FreeSWITCH ESL host |
+| `BRIDGE_ESL_PORT` | `8021` | FreeSWITCH ESL port |
+| `BRIDGE_ESL_PASSWORD` | `ClueCon` | FreeSWITCH ESL password |
+| `BRIDGE_TMP_DIR` | `/dev/shm` | Where bot WAV files are written (RAM-backed by default) |
+| `BRIDGE_WAV_FLUSH_MS` | `200` | Bot-audio → WAV flush interval (ms) |
+| `BRIDGE_AUDIO_TICK_MS` | `20` | User-audio → backend send interval (ms) |
+| `BRIDGE_SILENCE_THRESH_MS` | `150` | Silence-injection gap threshold (ms) |
+
+> **`BRIDGE_TMP_DIR` must match the Lua `WAV_DIR`.** The bridge writes bot WAV
+> files here and the Lua script reads them from the same path. Because the
+> bridge and FreeSWITCH run on the same host, `/dev/shm` (a RAM disk) is shared
+> between them — no disk I/O, faster than `/tmp`. If you change one, change both.
+
+---
+
+## Performance & Low-Latency Design
+
+The bridge is built to stay cheap and steady even at high call concurrency. The
+media hot path (`tickUserAudio`) runs **50 times per second per call**, so every
+allocation there multiplies fast. These are the optimizations that keep it lean:
+
+**1. No `json.Marshal` on the hot path.**
+The Twilio `media` event is assembled by appending pre-built byte fragments plus
+the sequence number and base64 payload (`buildMediaFrame`), instead of building a
+`map[string]any` and reflecting over it every tick. This removes the single most
+expensive per-tick cost. The JSON is byte-for-byte equivalent in field values
+(key order differs, which JSON parsers don't care about).
+
+**2. Zero steady-state allocations.**
+Each session reuses three buffers across ticks:
+- `frame` — the outbound JSON frame
+- `mulawScratch` — the PCM16→mu-law conversion output
+- `userBuf` ↔ `spareBuf` — double-buffered so `readFS` can keep appending while
+  the tick reads the previous buffer, with no reallocation
+
+Fewer allocations means less garbage-collector work, which means fewer GC pauses
+— and GC pauses are exactly what show up as audio jitter.
+
+**3. Table-driven mu-law conversion.**
+`mulawEncodeTable` (64KB) and `mulawDecodeTable` are precomputed once at startup,
+so each sample conversion is a single array lookup instead of a branchy
+arithmetic loop.
+
+**4. `TCP_NODELAY` on the backend socket.**
+Nagle's algorithm is disabled so our small 20ms frames are sent immediately
+rather than being coalesced (Go defaults this on; the bridge sets it explicitly).
+
+**5. Bounded buffers.**
+`userBuf` is capped at ~2s of audio and `botBuf` at ~10s. If a downstream stall
+ever lets a buffer overflow, the stale backlog is dropped — a single stuck call
+can never balloon memory and take down the host.
+
+**6. RAM-backed WAV files.**
+Bot audio is written to `/dev/shm` (a `tmpfs` RAM disk) by default instead of
+`/tmp`, removing physical disk I/O from the playback path.
+
+### What this does *not* fix
+
+The ~200ms bot-response latency comes from the **WAV-file + Lua-polling playback
+design** (`wavFlush` buffering + `WAV_POLL_MS` polling), which exists because
+`mod_audio_stream` is one-way and cannot play audio back over the WebSocket.
+The optimizations above improve **CPU headroom and audio steadiness under
+concurrency** — they do not shorten the bot's reply delay. Removing that delay
+would require a FreeSWITCH module that supports inbound audio playback.
 
 ---
 

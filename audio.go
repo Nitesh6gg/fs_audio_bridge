@@ -5,22 +5,51 @@ import (
 	"os"
 )
 
+// Precomputed conversion tables — filled once at startup so the per-sample
+// hot path is a single table lookup instead of a branchy arithmetic loop.
+var (
+	mulawEncodeTable [65536]byte  // uint16(PCM16 sample) -> mu-law byte
+	mulawDecodeTable [256]int16   // mu-law byte -> PCM16 sample
+)
+
+func init() {
+	for i := 0; i < 65536; i++ {
+		mulawEncodeTable[i] = encodeMulaw(int16(uint16(i)))
+	}
+	for i := 0; i < 256; i++ {
+		mulawDecodeTable[i] = decodeMulaw(byte(i))
+	}
+}
+
 // pcm16ToMulaw converts raw PCM16LE bytes to G.711 mu-law.
 func pcm16ToMulaw(pcm []byte) []byte {
 	n := len(pcm) / 2
 	out := make([]byte, n)
 	for i := range out {
-		s := int16(binary.LittleEndian.Uint16(pcm[i*2:]))
-		out[i] = encodeMulaw(s)
+		out[i] = mulawEncodeTable[binary.LittleEndian.Uint16(pcm[i*2:])]
 	}
 	return out
+}
+
+// pcm16ToMulawInto converts PCM16LE into dst, reusing dst's backing array
+// when it is large enough. Used on the 20ms hot path to avoid per-tick allocs.
+func pcm16ToMulawInto(dst, pcm []byte) []byte {
+	n := len(pcm) / 2
+	if cap(dst) < n {
+		dst = make([]byte, n)
+	}
+	dst = dst[:n]
+	for i := 0; i < n; i++ {
+		dst[i] = mulawEncodeTable[binary.LittleEndian.Uint16(pcm[i*2:])]
+	}
+	return dst
 }
 
 // mulawToPCM16 converts G.711 mu-law bytes to PCM16LE.
 func mulawToPCM16(mulaw []byte) []byte {
 	out := make([]byte, len(mulaw)*2)
 	for i, b := range mulaw {
-		binary.LittleEndian.PutUint16(out[i*2:], uint16(decodeMulaw(b)))
+		binary.LittleEndian.PutUint16(out[i*2:], uint16(mulawDecodeTable[b]))
 	}
 	return out
 }

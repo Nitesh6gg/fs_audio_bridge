@@ -5,13 +5,22 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
+)
+
+// Safety caps so a stalled backend or FreeSWITCH can never grow a buffer
+// without bound. Well above normal drain sizes — only hit if a tick stalls.
+const (
+	maxUserBuf = 32000 // ~2s of PCM16 at 8kHz (16000 B/s)
+	maxBotBuf  = 80000 // ~10s of mu-law at 8kHz (8000 B/s)
 )
 
 // Session holds all state for one active call.
@@ -27,8 +36,18 @@ type Session struct {
 	mu          sync.Mutex
 	micEnabled  bool   // true = forward user audio; false = bot is speaking, inject silence
 	userBuf     []byte // PCM16LE accumulator — flushed every audioTick
+	spareBuf    []byte // double-buffer partner for userBuf (avoids realloc churn)
 	botBuf      []byte // mulaw accumulator — flushed every wavFlush to a WAV file
 	lastFSAudio time.Time
+
+	// Pre-built JSON fragments for the outbound media frame. Assembling the
+	// frame by appending these + the counter + payload avoids a map alloc and
+	// reflection-based json.Marshal on the 20ms hot path.
+	mediaPrefix []byte // {"event":"media","sequenceNumber":"
+	mediaMid1   []byte // ","streamSid":"<sid>","media":{"track":"inbound","chunk":"
+	mediaMid2   []byte // ","timestamp":"
+	mediaMid3   []byte // ","payload":"
+	mediaSuffix []byte // "}}
 
 	playFile atomic.Int32 // WAV file counter: bot_<uuid>_0.wav, bot_<uuid>_1.wav, ...
 	seqNum   atomic.Int64 // Twilio protocol sequence number
@@ -40,14 +59,21 @@ type Session struct {
 }
 
 func newSession(uuid, botWSSURL, accountSID string) *Session {
+	sid := "FS_" + uuid
 	return &Session{
 		UUID:        uuid,
 		BotWSSURL:   botWSSURL,
 		AccountSID:  accountSID,
-		StreamSID:   "FS_" + uuid,
+		StreamSID:   sid,
 		micEnabled:  true,
 		lastFSAudio: time.Now(),
 		stopCh:      make(chan struct{}),
+
+		mediaPrefix: []byte(`{"event":"media","sequenceNumber":"`),
+		mediaMid1:   []byte(`","streamSid":"` + sid + `","media":{"track":"inbound","chunk":"`),
+		mediaMid2:   []byte(`","timestamp":"`),
+		mediaMid3:   []byte(`","payload":"`),
+		mediaSuffix: []byte(`"}}`),
 	}
 }
 
@@ -60,6 +86,12 @@ func (s *Session) start(fsConn *websocket.Conn) error {
 		return fmt.Errorf("dial backend %s: %w", s.BotWSSURL, err)
 	}
 	s.botConn = botConn
+
+	// Disable Nagle so our small 20ms frames go out immediately rather than
+	// being coalesced. Go defaults this on; set it explicitly to guarantee it.
+	if tcp, ok := botConn.UnderlyingConn().(*net.TCPConn); ok {
+		_ = tcp.SetNoDelay(true)
+	}
 
 	if err := s.sendHandshake(); err != nil {
 		botConn.Close()
@@ -164,6 +196,9 @@ func (s *Session) readFS() {
 		}
 		if msgType == websocket.BinaryMessage {
 			s.mu.Lock()
+			if len(s.userBuf)+len(data) > maxUserBuf {
+				s.userBuf = s.userBuf[:0] // overflow: drop stale backlog to bound memory
+			}
 			s.userBuf = append(s.userBuf, data...)
 			s.lastFSAudio = time.Now()
 			s.mu.Unlock()
@@ -204,6 +239,9 @@ func (s *Session) readBot() {
 			}
 			s.mu.Lock()
 			s.micEnabled = false // bot is speaking; suppress user audio
+			if len(s.botBuf)+len(mulaw) > maxBotBuf {
+				s.botBuf = s.botBuf[:0] // overflow: drop stale backlog to bound memory
+			}
 			s.botBuf = append(s.botBuf, mulaw...)
 			s.mu.Unlock()
 
@@ -217,27 +255,38 @@ func (s *Session) readBot() {
 
 // tickUserAudio flushes user audio to the backend every 20ms.
 // Time-based flushing (vs the old size-based 800-byte chunks) eliminates jitter.
+//
+// The hot path reuses three buffers across ticks (frame, mulawScratch, and a
+// double-buffered userBuf) so a steady-state call allocates nothing here —
+// keeping GC pauses (and the jitter they cause) to a minimum under load.
 func (s *Session) tickUserAudio() {
 	defer s.wg.Done()
 	ticker := time.NewTicker(audioTick)
 	defer ticker.Stop()
 
 	silence := makeSilence(160) // 20ms of mulaw silence at 8kHz
+	var frame []byte            // reused outbound JSON frame
+	var mulawScratch []byte     // reused PCM16->mulaw conversion buffer
 
 	for {
 		select {
 		case <-s.stopCh:
 			return
 		case <-ticker.C:
+			// Swap userBuf with spareBuf under the lock. We then own `buf`
+			// until the next swap (two ticks away), so readFS can keep
+			// appending into the fresh userBuf without racing our read.
 			s.mu.Lock()
 			micOn := s.micEnabled
 			buf := s.userBuf
-			s.userBuf = nil
+			s.userBuf = s.spareBuf[:0]
+			s.spareBuf = buf
 			s.mu.Unlock()
 
 			var mulaw []byte
 			if micOn && len(buf) > 0 {
-				mulaw = pcm16ToMulaw(buf)
+				mulawScratch = pcm16ToMulawInto(mulawScratch, buf)
+				mulaw = mulawScratch
 			} else {
 				// Either the bot is speaking, or the mic is on but no audio
 				// arrived this tick. Send 20ms of silence so the backend gets
@@ -247,20 +296,38 @@ func (s *Session) tickUserAudio() {
 			}
 
 			seq := s.seqNum.Add(1)
-			msg, _ := json.Marshal(map[string]any{
-				"event":          "media",
-				"sequenceNumber": fmt.Sprintf("%d", seq),
-				"streamSid":      s.StreamSID,
-				"media": map[string]any{
-					"track":     "inbound",
-					"chunk":     fmt.Sprintf("%d", seq),
-					"timestamp": fmt.Sprintf("%d", time.Now().UnixMilli()),
-					"payload":   base64.StdEncoding.EncodeToString(mulaw),
-				},
-			})
-			s.writeBotText(msg)
+			frame = s.buildMediaFrame(frame, seq, time.Now().UnixMilli(), mulaw)
+			s.writeBotText(frame)
 		}
 	}
+}
+
+// buildMediaFrame assembles the Twilio media JSON into dst (reusing its
+// backing array) instead of marshaling a map. The output is byte-for-byte
+// equivalent to the previous json.Marshal in field values; key order differs
+// but JSON key order is not significant to the backend parser.
+func (s *Session) buildMediaFrame(dst []byte, seq, tsMs int64, mulaw []byte) []byte {
+	dst = dst[:0]
+	dst = append(dst, s.mediaPrefix...)
+	dst = strconv.AppendInt(dst, seq, 10)
+	dst = append(dst, s.mediaMid1...)
+	dst = strconv.AppendInt(dst, seq, 10)
+	dst = append(dst, s.mediaMid2...)
+	dst = strconv.AppendInt(dst, tsMs, 10)
+	dst = append(dst, s.mediaMid3...)
+
+	// base64-encode the payload straight into dst (no intermediate string).
+	need := len(dst) + base64.StdEncoding.EncodedLen(len(mulaw)) + len(s.mediaSuffix)
+	if cap(dst) < need {
+		grown := make([]byte, len(dst), need+64)
+		copy(grown, dst)
+		dst = grown
+	}
+	start := len(dst)
+	dst = dst[:start+base64.StdEncoding.EncodedLen(len(mulaw))]
+	base64.StdEncoding.Encode(dst[start:], mulaw)
+	dst = append(dst, s.mediaSuffix...)
+	return dst
 }
 
 // tickBotWAV flushes bot audio to a WAV file every 200ms for Lua to play.

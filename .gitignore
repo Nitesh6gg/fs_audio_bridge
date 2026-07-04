@@ -1,0 +1,7 @@
+# Compiled binaries
+fs_audio_bridge
+fs_audio_bridge.exe
+*.exe
+
+# Bot audio scratch files
+bot_*.wav

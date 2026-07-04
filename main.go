@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -12,17 +13,38 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const (
-	httpAddr      = ":3008"
-	wsAddr        = ":4008"
-	eslHost       = "127.0.0.1"
-	eslPort       = "8021"
-	eslPassword   = "ClueCon"
-	tmpDir        = "/tmp"
-	wavFlush      = 200 * time.Millisecond // flush bot audio to WAV every 200ms
-	audioTick     = 20 * time.Millisecond  // send user audio every 20ms (fixes jitter)
-	silenceThresh = 150 * time.Millisecond // inject silence after this gap
+// Config — all overridable via environment variables. Defaults match the
+// previous hardcoded values, so behaviour is identical when nothing is set.
+var (
+	httpAddr      = envStr("BRIDGE_HTTP_ADDR", ":3008")
+	wsAddr        = envStr("BRIDGE_WS_ADDR", ":4008")
+	eslHost       = envStr("BRIDGE_ESL_HOST", "127.0.0.1")
+	eslPort       = envStr("BRIDGE_ESL_PORT", "8021")
+	eslPassword   = envStr("BRIDGE_ESL_PASSWORD", "ClueCon")
+	tmpDir        = envStr("BRIDGE_TMP_DIR", "/dev/shm") // RAM-backed by default (no disk I/O)
+	wavFlush      = envDurMS("BRIDGE_WAV_FLUSH_MS", 200) // flush bot audio to WAV every 200ms
+	audioTick     = envDurMS("BRIDGE_AUDIO_TICK_MS", 20) // send user audio every 20ms (fixes jitter)
+	silenceThresh = envDurMS("BRIDGE_SILENCE_THRESH_MS", 150)
 )
+
+// envStr returns the env var value for key, or def if unset/empty.
+func envStr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+// envDurMS returns the env var (an integer number of milliseconds) as a
+// time.Duration, or defMS milliseconds if unset/invalid.
+func envDurMS(key string, defMS int) time.Duration {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return time.Duration(n) * time.Millisecond
+		}
+	}
+	return time.Duration(defMS) * time.Millisecond
+}
 
 var (
 	sessions = &sync.Map{} // uuid -> *Session

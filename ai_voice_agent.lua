@@ -13,7 +13,7 @@ local BRIDGE_HOST         = "127.0.0.1"  -- fs_audio_bridge runs on same server
 
 local BRIDGE_HTTP = string.format("http://%s:3008", BRIDGE_HOST)
 local BRIDGE_WS   = string.format("ws://%s:4008",   BRIDGE_HOST)
-local WAV_DIR     = "/tmp"
+local WAV_DIR     = "/dev/shm"  -- RAM-backed; must match BRIDGE_TMP_DIR in the bridge
 local WAV_POLL_MS = 50  -- check for new WAV files every 50ms
 
 -- ── helpers ──────────────────────────────────────────────────
