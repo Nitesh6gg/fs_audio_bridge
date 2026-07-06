@@ -23,6 +23,18 @@ const (
 	maxBotBuf  = 80000 // ~10s of mu-law at 8kHz (8000 B/s)
 )
 
+// tickBufs holds the per-goroutine scratch buffers for tickUserAudio.
+// Pooled so sessions donate their grown buffers to new sessions on teardown,
+// eliminating the ramp-up allocation cost for every new call under high churn.
+type tickBufs struct {
+	frame        []byte
+	mulawScratch []byte
+}
+
+var tickBufPool = sync.Pool{
+	New: func() any { return new(tickBufs) },
+}
+
 // Session holds all state for one active call.
 type Session struct {
 	UUID       string
@@ -38,6 +50,7 @@ type Session struct {
 	userBuf     []byte // PCM16LE accumulator — flushed every audioTick
 	spareBuf    []byte // double-buffer partner for userBuf (avoids realloc churn)
 	botBuf      []byte // mulaw accumulator — flushed every wavFlush to a WAV file
+	spareBotBuf []byte // double-buffer partner for botBuf (same pattern as spareBuf)
 	lastFSAudio time.Time
 
 	// Pre-built JSON fragments for the outbound media frame. Assembling the
@@ -197,7 +210,8 @@ func (s *Session) readFS() {
 		if msgType == websocket.BinaryMessage {
 			s.mu.Lock()
 			if len(s.userBuf)+len(data) > maxUserBuf {
-				s.userBuf = s.userBuf[:0] // overflow: drop stale backlog to bound memory
+				s.userBuf = s.userBuf[:0]
+				globalUserDrops.Add(1)
 			}
 			s.userBuf = append(s.userBuf, data...)
 			s.lastFSAudio = time.Now()
@@ -240,7 +254,8 @@ func (s *Session) readBot() {
 			s.mu.Lock()
 			s.micEnabled = false // bot is speaking; suppress user audio
 			if len(s.botBuf)+len(mulaw) > maxBotBuf {
-				s.botBuf = s.botBuf[:0] // overflow: drop stale backlog to bound memory
+				s.botBuf = s.botBuf[:0]
+				globalBotDrops.Add(1)
 			}
 			s.botBuf = append(s.botBuf, mulaw...)
 			s.mu.Unlock()
@@ -256,17 +271,22 @@ func (s *Session) readBot() {
 // tickUserAudio flushes user audio to the backend every 20ms.
 // Time-based flushing (vs the old size-based 800-byte chunks) eliminates jitter.
 //
-// The hot path reuses three buffers across ticks (frame, mulawScratch, and a
-// double-buffered userBuf) so a steady-state call allocates nothing here —
-// keeping GC pauses (and the jitter they cause) to a minimum under load.
+// Scratch buffers (frame, mulawScratch) are borrowed from tickBufPool so they
+// are donated back when the goroutine exits — new sessions reuse grown buffers
+// from just-ended sessions instead of allocating from scratch.
 func (s *Session) tickUserAudio() {
 	defer s.wg.Done()
 	ticker := time.NewTicker(audioTick)
 	defer ticker.Stop()
 
 	silence := makeSilence(160) // 20ms of mulaw silence at 8kHz
-	var frame []byte            // reused outbound JSON frame
-	var mulawScratch []byte     // reused PCM16->mulaw conversion buffer
+
+	tb := tickBufPool.Get().(*tickBufs)
+	defer func() {
+		tb.frame = tb.frame[:0]
+		tb.mulawScratch = tb.mulawScratch[:0]
+		tickBufPool.Put(tb)
+	}()
 
 	for {
 		select {
@@ -285,8 +305,8 @@ func (s *Session) tickUserAudio() {
 
 			var mulaw []byte
 			if micOn && len(buf) > 0 {
-				mulawScratch = pcm16ToMulawInto(mulawScratch, buf)
-				mulaw = mulawScratch
+				tb.mulawScratch = pcm16ToMulawInto(tb.mulawScratch, buf)
+				mulaw = tb.mulawScratch
 			} else {
 				// Either the bot is speaking, or the mic is on but no audio
 				// arrived this tick. Send 20ms of silence so the backend gets
@@ -296,8 +316,9 @@ func (s *Session) tickUserAudio() {
 			}
 
 			seq := s.seqNum.Add(1)
-			frame = s.buildMediaFrame(frame, seq, time.Now().UnixMilli(), mulaw)
-			s.writeBotText(frame)
+			tb.frame = s.buildMediaFrame(tb.frame, seq, time.Now().UnixMilli(), mulaw)
+			s.writeBotText(tb.frame)
+			globalPacketsSent.Add(1)
 		}
 	}
 }
@@ -331,6 +352,8 @@ func (s *Session) buildMediaFrame(dst []byte, seq, tsMs int64, mulaw []byte) []b
 }
 
 // tickBotWAV flushes bot audio to a WAV file every 200ms for Lua to play.
+// Uses double-buffering (spareBotBuf) and a pooled PCM scratch buffer to
+// eliminate the two allocations that previously happened on every non-empty tick.
 func (s *Session) tickBotWAV() {
 	defer s.wg.Done()
 	ticker := time.NewTicker(wavFlush)
@@ -343,7 +366,8 @@ func (s *Session) tickBotWAV() {
 		case <-ticker.C:
 			s.mu.Lock()
 			buf := s.botBuf
-			s.botBuf = nil
+			s.botBuf = s.spareBotBuf[:0] // nil[:0] is valid; safe on first tick
+			s.spareBotBuf = buf
 			s.mu.Unlock()
 
 			if len(buf) == 0 {
@@ -352,10 +376,14 @@ func (s *Session) tickBotWAV() {
 
 			idx := s.playFile.Add(1) - 1
 			path := fmt.Sprintf("%s/bot_%s_%d.wav", tmpDir, s.UUID, idx)
-			pcm := mulawToPCM16(buf)
-			if err := writePCMWAV(path, pcm); err != nil {
+
+			pb := pcmBufPool.Get().(*pcmBuf)
+			pb.b = mulawToPCM16Into(pb.b, buf)
+			if err := writePCMWAV(path, pb.b); err != nil {
 				log.Printf("[%s] WAV write error: %v", s.UUID, err)
 			}
+			pb.b = pb.b[:0]
+			pcmBufPool.Put(pb)
 		}
 	}
 }

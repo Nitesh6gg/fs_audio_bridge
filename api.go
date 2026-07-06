@@ -29,6 +29,7 @@ func handleRegister(w http.ResponseWriter, r *http.Request) {
 
 	s := newSession(req.UUID, req.BotWSSURL, req.AccountSID)
 	sessions.Store(req.UUID, s)
+	globalCallsAccepted.Add(1)
 	log.Printf("[register] uuid=%s url=%s", req.UUID, req.BotWSSURL)
 
 	w.Header().Set("Content-Type", "application/json")

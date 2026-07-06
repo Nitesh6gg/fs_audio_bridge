@@ -3,7 +3,16 @@ package main
 import (
 	"encoding/binary"
 	"os"
+	"sync"
 )
+
+// pcmBuf is the pooled wrapper for the bot-WAV PCM conversion scratch buffer.
+// Pooled so the per-200ms allocation in tickBotWAV is eliminated under load.
+type pcmBuf struct{ b []byte }
+
+var pcmBufPool = sync.Pool{
+	New: func() any { return &pcmBuf{b: make([]byte, 0, 3200)} }, // 200ms PCM16 at 8kHz
+}
 
 // Precomputed conversion tables — filled once at startup so the per-sample
 // hot path is a single table lookup instead of a branchy arithmetic loop.
@@ -52,6 +61,20 @@ func mulawToPCM16(mulaw []byte) []byte {
 		binary.LittleEndian.PutUint16(out[i*2:], uint16(mulawDecodeTable[b]))
 	}
 	return out
+}
+
+// mulawToPCM16Into converts mu-law into dst, reusing dst's backing array when
+// it is large enough. Used with pcmBufPool in tickBotWAV to avoid per-flush allocs.
+func mulawToPCM16Into(dst, mulaw []byte) []byte {
+	need := len(mulaw) * 2
+	if cap(dst) < need {
+		dst = make([]byte, need)
+	}
+	dst = dst[:need]
+	for i, b := range mulaw {
+		binary.LittleEndian.PutUint16(dst[i*2:], uint16(mulawDecodeTable[b]))
+	}
+	return dst
 }
 
 // makeSilence returns n bytes of mu-law silence (0xFF = zero PCM).

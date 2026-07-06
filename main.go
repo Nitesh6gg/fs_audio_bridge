@@ -59,6 +59,7 @@ func main() {
 	apiMux.HandleFunc("/register", handleRegister)
 	apiMux.HandleFunc("/stop", handleStop)
 	apiMux.HandleFunc("/status", handleStatus)
+	apiMux.HandleFunc("/metrics", handleMetrics)
 
 	go func() {
 		log.Printf("[bridge] HTTP API on %s", httpAddr)
